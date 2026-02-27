@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Film Walls Room</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="scene" aria-label="Video room prototype">
+      <canvas id="roomCanvas" class="room-canvas" aria-hidden="true"></canvas>
+    </main>
+
+    <button class="start-button" id="startButton" hidden>Tap To Start</button>
+    <button class="tilt-button" id="tiltButton" hidden>Enable Tilt Light</button>
+
+    <video id="sourceVideo" class="source-video"></video>
+
+    <script src="https://unpkg.com/three@0.160.1/build/three.min.js" defer></script>
+    <script src="app.js" defer></script>
+  </body>
+</html>
