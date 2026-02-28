@@ -1,3 +1,6 @@
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
 const VIDEO_SRC = "Film_Strips_Wall_720_h264.mp4";
 const MODEL_SRC = "SSJJ.glb";
 const LOOP_WRAP_EPSILON = 0.2;
@@ -21,6 +24,49 @@ const MODEL_HEIGHT_FIT = 0.85;
 const MODEL_DEPTH_FIT = 0.58;
 const MODEL_FLOOR_MARGIN = 0.01;
 const MODEL_WALL_MARGIN = 0.04;
+const MODEL_YAW_OFFSET = Math.PI / 2;
+const MODEL_AMBIENT_BASE_INTENSITY = 0.95;
+const MODEL_KEY_BASE_INTENSITY = 0.85;
+const MODEL_LIGHT_MIN_INTENSITY_FACTOR = 0;
+const MODEL_LIGHT_MAX_INTENSITY_FACTOR = 1.95;
+const MODEL_LIGHT_MIN_COLOR = 0;
+const MODEL_LIGHT_MAX_COLOR = 1.22;
+const MODEL_LIGHT_SMOOTHING = 0.14;
+const MODEL_LIGHT_GAMMA = 1;
+const MODEL_EDGE_ALPHA = 0.88;
+const MODEL_EDGE_POWER = 1.55;
+const MODEL_DREAM_WARP_MACRO_AMPLITUDE = 0.055;
+const MODEL_DREAM_WARP_MACRO_FREQUENCY = 2.35;
+const MODEL_DREAM_WARP_MACRO_SPEED = 0.1;
+const MODEL_DREAM_WARP_MICRO_AMPLITUDE = 0.0028;
+const MODEL_DREAM_WARP_MICRO_FREQUENCY = 6.6;
+const MODEL_DREAM_WARP_MICRO_SPEED = 0.45;
+const MODEL_POINTER_LIGHT_MAX_INTENSITY = 1.65;
+const MODEL_POINTER_LIGHT_DISTANCE = 5.4;
+const MODEL_POINTER_LIGHT_DECAY = 1.48;
+const MODEL_POINTER_LIGHT_SMOOTHING = 0.14;
+const MODEL_POINTER_LIGHT_HOVER_RADIUS = 0.36;
+const MODEL_POINTER_LIGHT_OFFSET = 0.17;
+const MODEL_POINTER_LIGHT_CENTER_OFFSET = 0.48;
+const MODEL_POINTER_LIGHT_HIT_BLEND = 0.32;
+const MODEL_DISSOLVE_BASE_RATIO = 0.34;
+const MODEL_DISSOLVE_MAX_RATIO = 1.08;
+const MODEL_DISSOLVE_SOFTNESS_RATIO = 0.055;
+const MODEL_DISSOLVE_JITTER_RATIO = 0.028;
+const MODEL_DISSOLVE_DRIFT_RATIO = 0.16;
+const MODEL_DISSOLVE_OUT_MS = 45000;
+const MODEL_DISSOLVE_IN_MS = 45000;
+const MODEL_DISSOLVE_VISIBILITY_EDGE = 0.12;
+const MODEL_DISSOLVE_MIN_VISIBILITY = 0.58;
+const MODEL_DISSOLVE_SIDE_RATIO = 0.46;
+const MODEL_DISSOLVE_PROTECTED_ALPHA = 0.9;
+
+const VIDEO_LIGHT_SAMPLE_WIDTH = 24;
+const VIDEO_LIGHT_SAMPLE_HEIGHT = 14;
+const VIDEO_LIGHT_SAMPLE_MS = 120;
+const VIDEO_LIGHT_SMOOTHING = 0.18;
+const VIDEO_LIGHT_MIN_FACTOR = 0.72;
+const VIDEO_LIGHT_MAX_FACTOR = 1.08;
 
 const DRIFT_BASE_SPEED = 0.08;
 const DRIFT_MAX_SPEED = 0.32;
@@ -72,12 +118,6 @@ const sourceVideo = document.getElementById("sourceVideo");
 const startButton = document.getElementById("startButton");
 const tiltButton = document.getElementById("tiltButton");
 
-if (!window.THREE) {
-  throw new Error("Three.js failed to load.");
-}
-
-const { THREE } = window;
-
 const renderer = new THREE.WebGLRenderer({
   canvas,
   antialias: true,
@@ -91,11 +131,22 @@ const MAX_ANISOTROPY = Math.max(1, renderer.capabilities.getMaxAnisotropy());
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
 
-const modelAmbientLight = new THREE.AmbientLight(0xffffff, 0.95);
-const modelKeyLight = new THREE.DirectionalLight(0xffffff, 0.85);
+const modelAmbientLight = new THREE.AmbientLight(
+  0xffffff,
+  MODEL_AMBIENT_BASE_INTENSITY
+);
+const modelKeyLight = new THREE.DirectionalLight(0xffffff, MODEL_KEY_BASE_INTENSITY);
 modelKeyLight.position.set(-1.2, 1.8, 1.4);
+const modelPointerLight = new THREE.PointLight(
+  0xffffff,
+  0,
+  MODEL_POINTER_LIGHT_DISTANCE,
+  MODEL_POINTER_LIGHT_DECAY
+);
+modelPointerLight.position.set(0, 0, 0.6);
 scene.add(modelAmbientLight);
 scene.add(modelKeyLight);
+scene.add(modelPointerLight);
 
 const camera = new THREE.PerspectiveCamera(CAMERA_FOV, 1, 0.05, 220);
 camera.position.set(0, 0, 0);
@@ -104,6 +155,10 @@ camera.rotation.order = "YXZ";
 const raycaster = new THREE.Raycaster();
 const pointerNdc = new THREE.Vector2();
 const projectTemp = new THREE.Vector3();
+const modelRaycastNdc = new THREE.Vector2();
+const modelPointerTarget = new THREE.Vector3();
+const modelPointerNormal = new THREE.Vector3();
+const modelPointerCameraVec = new THREE.Vector3();
 
 const geometryState = {
   width: 0,
@@ -171,6 +226,25 @@ const clickableMeshes = [];
 const modelState = {
   root: null,
   loaded: false,
+  roomIndex: 0,
+  lightFactor: 1,
+  materials: [],
+  dreamShaders: [],
+  centerWorld: new THREE.Vector3(),
+  pointerLightIntensity: 0,
+  dissolveActive: false,
+  dissolveCenterWorld: new THREE.Vector3(),
+  dissolveBaseRadius: 0.1,
+  dissolveMaxRadius: 1,
+  dissolveRadius: 0,
+  dissolveSoftness: 0.03,
+  dissolveJitter: 0.02,
+  dissolveDriftAmp: 0,
+  dissolveCycleStartMs: 0,
+  dissolveOutMs: MODEL_DISSOLVE_OUT_MS,
+  dissolveInMs: MODEL_DISSOLVE_IN_MS,
+  dissolveSideStartX: 0,
+  dissolveSideEndX: 0,
 };
 
 function clamp(value, min, max) {
@@ -298,6 +372,17 @@ function createTrack(depth, existingVideo = null) {
     speed,
     video,
     softSource,
+    lightSample: createSoftSource(
+      video,
+      VIDEO_LIGHT_SAMPLE_WIDTH,
+      VIDEO_LIGHT_SAMPLE_HEIGHT,
+      0
+    ),
+    lightFactor: 1,
+    lightTarget: 1,
+    lightLuma: 1,
+    lightLumaTarget: 1,
+    lightLastSampleMs: 0,
     textures: {
       top: textureFactory(Math.PI / 2),
       side: textureFactory(Math.PI),
@@ -325,6 +410,8 @@ function fitModelInFirstRoom(root) {
     root.rotation.y = Math.PI / 2;
     root.updateMatrixWorld(true);
   }
+  root.rotation.y += MODEL_YAW_OFFSET;
+  root.updateMatrixWorld(true);
 
   const bounds = new THREE.Box3().setFromObject(root);
   bounds.getSize(size);
@@ -342,22 +429,208 @@ function fitModelInFirstRoom(root) {
 
   const placedBounds = new THREE.Box3().setFromObject(root);
   const floorY = -ROOM_HALF_HEIGHT + MODEL_FLOOR_MARGIN;
-  const backWallZ = -(ROOM_NEAR_DEPTH + ROOM_LENGTH) + MODEL_WALL_MARGIN;
-  const centerX = (placedBounds.min.x + placedBounds.max.x) * 0.5;
+  const leftWallX = -ROOM_HALF_WIDTH + MODEL_WALL_MARGIN;
+  const behindRoomMidZ = ROOM_LENGTH * 0.5 - ROOM_NEAR_DEPTH;
+  const centerZ = (placedBounds.min.z + placedBounds.max.z) * 0.5;
 
-  root.position.x += -centerX;
+  root.position.x += leftWallX - placedBounds.min.x;
   root.position.y += floorY - placedBounds.min.y;
-  root.position.z += backWallZ - placedBounds.min.z;
+  root.position.z += behindRoomMidZ - centerZ;
   root.updateMatrixWorld(true);
+
+  const finalBounds = new THREE.Box3().setFromObject(root);
+  finalBounds.getCenter(modelState.centerWorld);
+  modelState.dissolveCenterWorld.copy(modelState.centerWorld);
+  const finalSize = new THREE.Vector3();
+  finalBounds.getSize(finalSize);
+  const diagonal = Math.max(finalSize.length(), 0.001);
+  modelState.dissolveBaseRadius = diagonal * MODEL_DISSOLVE_BASE_RATIO;
+  modelState.dissolveMaxRadius = diagonal * MODEL_DISSOLVE_MAX_RATIO;
+  modelState.dissolveSoftness = diagonal * MODEL_DISSOLVE_SOFTNESS_RATIO;
+  modelState.dissolveJitter = diagonal * MODEL_DISSOLVE_JITTER_RATIO;
+  modelState.dissolveDriftAmp = diagonal * MODEL_DISSOLVE_DRIFT_RATIO;
+  modelState.dissolveSideStartX = finalBounds.min.x;
+  modelState.dissolveSideEndX = lerp(
+    finalBounds.min.x,
+    finalBounds.max.x,
+    MODEL_DISSOLVE_SIDE_RATIO
+  );
+  modelState.dissolveRadius = modelState.dissolveBaseRadius;
+  modelState.dissolveActive = true;
+  modelState.dissolveCycleStartMs = performance.now();
+  modelState.roomIndex = -1;
+}
+
+function applyDreamMaterialShader(material) {
+  if (!material || material.userData?.dreamPatched) {
+    return;
+  }
+
+  const supportsNormalLighting =
+    material.isMeshStandardMaterial ||
+    material.isMeshPhysicalMaterial ||
+    material.isMeshPhongMaterial ||
+    material.isMeshLambertMaterial;
+
+  if (!supportsNormalLighting) {
+    return;
+  }
+
+  material.userData = material.userData || {};
+  material.userData.dreamPatched = true;
+  material.transparent = true;
+  material.side = THREE.DoubleSide;
+  material.depthWrite = true;
+  material.depthTest = true;
+  material.alphaTest = 0.01;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uDreamTime = { value: 0 };
+    shader.uniforms.uDreamMacroAmp = { value: MODEL_DREAM_WARP_MACRO_AMPLITUDE };
+    shader.uniforms.uDreamMacroFreq = { value: MODEL_DREAM_WARP_MACRO_FREQUENCY };
+    shader.uniforms.uDreamMacroSpeed = { value: MODEL_DREAM_WARP_MACRO_SPEED };
+    shader.uniforms.uDreamMicroAmp = { value: MODEL_DREAM_WARP_MICRO_AMPLITUDE };
+    shader.uniforms.uDreamMicroFreq = { value: MODEL_DREAM_WARP_MICRO_FREQUENCY };
+    shader.uniforms.uDreamMicroSpeed = { value: MODEL_DREAM_WARP_MICRO_SPEED };
+    shader.uniforms.uDreamEdgeAlpha = { value: MODEL_EDGE_ALPHA };
+    shader.uniforms.uDreamEdgePower = { value: MODEL_EDGE_POWER };
+    shader.uniforms.uDissolveActive = { value: 0 };
+    shader.uniforms.uDissolveCenter = { value: new THREE.Vector3() };
+    shader.uniforms.uDissolveRadius = { value: 0 };
+    shader.uniforms.uDissolveSoftness = { value: 0.01 };
+    shader.uniforms.uDissolveJitter = { value: 0 };
+    shader.uniforms.uDissolveVisibility = { value: 1 };
+    shader.uniforms.uDissolveSideStartX = { value: 0 };
+    shader.uniforms.uDissolveSideEndX = { value: 0 };
+    shader.uniforms.uDissolveProtectedAlpha = { value: MODEL_DISSOLVE_PROTECTED_ALPHA };
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+uniform float uDreamTime;
+uniform float uDreamMacroAmp;
+uniform float uDreamMacroFreq;
+uniform float uDreamMacroSpeed;
+uniform float uDreamMicroAmp;
+uniform float uDreamMicroFreq;
+uniform float uDreamMicroSpeed;
+varying vec3 vDreamWorldPos;`
+      )
+      .replace(
+        "#include <begin_vertex>",
+        `#include <begin_vertex>
+float dreamMacroTime = uDreamTime * uDreamMacroSpeed;
+float dreamWaveA =
+  sin((position.x * 2.35 + dreamMacroTime * 1.75) * uDreamMacroFreq) *
+  sin((position.y * 1.92 - dreamMacroTime * 1.24) * uDreamMacroFreq);
+float dreamWaveB =
+  sin((position.z * 2.08 + dreamMacroTime * 1.13) * uDreamMacroFreq) *
+  sin((position.x * 1.66 - dreamMacroTime * 0.91) * uDreamMacroFreq);
+float dreamWave = (dreamWaveA + 0.66 * dreamWaveB) / 1.66;
+vec3 dreamMacroOffset = vec3(
+  sin((position.y * 1.9 + dreamMacroTime * 1.6) * uDreamMacroFreq),
+  sin((position.z * 2.1 - dreamMacroTime * 1.2) * uDreamMacroFreq),
+  sin((position.x * 1.7 + dreamMacroTime * 1.4) * uDreamMacroFreq)
+);
+
+float dreamMicroTime = uDreamTime * uDreamMicroSpeed;
+vec3 dreamMicroOffset = vec3(
+  sin((position.x * 1.7 + position.y * 2.1 + dreamMicroTime * 2.4) * uDreamMicroFreq),
+  sin((position.y * 1.9 + position.z * 2.2 - dreamMicroTime * 2.7) * uDreamMicroFreq),
+  sin((position.z * 2.0 + position.x * 1.6 + dreamMicroTime * 2.1) * uDreamMicroFreq)
+);
+float dreamMicroPulseA =
+  0.5 + 0.5 * sin(dreamMicroTime * 0.61 + position.x * 1.17 + position.z * 0.73);
+float dreamMicroPulseB =
+  0.5 + 0.5 * sin(dreamMicroTime * 0.47 - position.y * 0.94 + position.x * 0.51);
+float dreamMicroPulse = smoothstep(0.3, 0.96, dreamMicroPulseA * dreamMicroPulseB);
+float dreamMicroAmp = uDreamMicroAmp * mix(0.45, 1.0, dreamMicroPulse);
+
+transformed += normal * (dreamWave * uDreamMacroAmp);
+transformed += dreamMacroOffset * (uDreamMacroAmp * 0.4);
+transformed += dreamMicroOffset * dreamMicroAmp;
+vec4 dreamWorldPos4 = modelMatrix * vec4(transformed, 1.0);
+vDreamWorldPos = dreamWorldPos4.xyz;`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+uniform float uDreamEdgeAlpha;
+uniform float uDreamEdgePower;
+uniform float uDreamTime;
+uniform float uDissolveActive;
+uniform vec3 uDissolveCenter;
+uniform float uDissolveRadius;
+uniform float uDissolveSoftness;
+uniform float uDissolveJitter;
+uniform float uDissolveVisibility;
+uniform float uDissolveSideStartX;
+uniform float uDissolveSideEndX;
+uniform float uDissolveProtectedAlpha;
+varying vec3 vDreamWorldPos;`
+      )
+      .replace(
+        "#include <opaque_fragment>",
+        `float dreamNdotV = abs(dot(normalize(normal), normalize(vViewPosition)));
+float dreamEdgeFade = mix(uDreamEdgeAlpha, 1.0, pow(dreamNdotV, uDreamEdgePower));
+float dreamDissolveMask = 1.0;
+if (uDissolveActive > 0.5) {
+  vec3 dreamShapePos = vDreamWorldPos - uDissolveCenter;
+  dreamShapePos.x *= 1.2 + 0.14 * sin(uDreamTime * 0.37);
+  dreamShapePos.y *= 0.86 + 0.12 * cos(uDreamTime * 0.29);
+  dreamShapePos.z *= 1.1 + 0.1 * sin(uDreamTime * 0.43);
+  float dreamDist = length(dreamShapePos);
+  float dreamNoise =
+    0.5 + 0.5 * sin(
+      (vDreamWorldPos.x * 5.3 + vDreamWorldPos.y * 4.1 + vDreamWorldPos.z * 3.7) +
+      uDreamTime * 1.8
+    );
+  float dreamRadius = uDissolveRadius + (dreamNoise - 0.5) * uDissolveJitter;
+  float dreamCore = 1.0 - smoothstep(
+    dreamRadius - uDissolveSoftness,
+    dreamRadius + uDissolveSoftness,
+    dreamDist
+  );
+  dreamCore = mix(0.2, 1.0, dreamCore);
+  float dreamEdgeWeight = 1.0 - pow(dreamNdotV, 1.35);
+  float dreamEdgeMotion = 0.78 + 0.22 * sin(uDreamTime * 0.9 + dreamNoise * 6.2831);
+  dreamDissolveMask = clamp(
+    dreamCore - dreamEdgeWeight * (1.0 - dreamCore) * dreamEdgeMotion * 0.46,
+    0.16,
+    1.0
+  );
+}
+dreamDissolveMask *= uDissolveVisibility;
+float dreamSideMask = 1.0 - smoothstep(
+  uDissolveSideStartX,
+  max(uDissolveSideStartX + 0.0001, uDissolveSideEndX),
+  vDreamWorldPos.x
+);
+dreamSideMask = clamp(dreamSideMask, 0.0, 1.0);
+float dreamScopedMask = mix(1.0, dreamDissolveMask, dreamSideMask);
+float dreamProtectedMask = mix(uDissolveProtectedAlpha, 0.0, dreamSideMask);
+float dreamFinalMask = max(dreamScopedMask, dreamProtectedMask);
+diffuseColor.a *= dreamEdgeFade * dreamFinalMask;
+#include <opaque_fragment>`
+      );
+
+    modelState.dreamShaders.push(shader);
+  };
+
+  material.customProgramCacheKey = () =>
+    `dream-v2-${MODEL_EDGE_ALPHA}-${MODEL_DREAM_WARP_MACRO_AMPLITUDE}-${MODEL_DREAM_WARP_MICRO_AMPLITUDE}`;
+  material.needsUpdate = true;
 }
 
 function loadModelAsset() {
-  if (!THREE.GLTFLoader) {
+  if (!GLTFLoader) {
     console.warn("GLTFLoader is unavailable; SSJJ.glb was not loaded.");
     return;
   }
 
-  const loader = new THREE.GLTFLoader();
+  const loader = new GLTFLoader();
   loader.load(
     MODEL_SRC,
     (gltf) => {
@@ -366,18 +639,43 @@ function loadModelAsset() {
         return;
       }
 
+      modelState.materials = [];
+      modelState.dreamShaders = [];
       root.traverse((node) => {
         if (!node.isMesh) {
           return;
         }
 
+        node.renderOrder = 18;
+
         const mats = Array.isArray(node.material) ? node.material : [node.material];
         mats.forEach((mat) => {
-          if (!mat || !mat.map) {
+          if (!mat) {
             return;
           }
-          mat.map.anisotropy = MAX_ANISOTROPY;
-          mat.map.needsUpdate = true;
+
+          applyDreamMaterialShader(mat);
+
+          if (mat.map) {
+            mat.map.anisotropy = MAX_ANISOTROPY;
+            mat.map.needsUpdate = true;
+          }
+
+          const alreadyTracked = modelState.materials.some(
+            (entry) => entry.material === mat
+          );
+          if (!alreadyTracked) {
+            modelState.materials.push({
+              material: mat,
+              baseOpacity: typeof mat.opacity === "number" ? mat.opacity : 1,
+              baseColor: mat.color ? mat.color.clone() : null,
+              baseEmissive: mat.emissive ? mat.emissive.clone() : null,
+              baseEmissiveIntensity:
+                typeof mat.emissiveIntensity === "number"
+                  ? mat.emissiveIntensity
+                  : 1,
+            });
+          }
         });
       });
 
@@ -905,6 +1203,54 @@ function updateSoftTrackTextures(nowMs) {
   });
 }
 
+function updateTrackLighting(nowMs) {
+  tracks.forEach((track) => {
+    const sample = track.lightSample;
+    if (!sample || sample.video.readyState < 2) {
+      return;
+    }
+
+    if (nowMs - track.lightLastSampleMs >= VIDEO_LIGHT_SAMPLE_MS) {
+      track.lightLastSampleMs = nowMs;
+      try {
+        sample.ctx.drawImage(sample.video, 0, 0, sample.width, sample.height);
+        const data = sample.ctx.getImageData(0, 0, sample.width, sample.height).data;
+        let lumaTotal = 0;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 8) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          lumaTotal += (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+          count += 1;
+        }
+        const avgLuma = clamp(count > 0 ? lumaTotal / count : 0.5, 0, 1);
+        const lumaTarget = clamp((avgLuma - 0.01) / 0.99, 0, 1);
+        track.lightLumaTarget = lumaTarget;
+        track.lightTarget = lerp(
+          VIDEO_LIGHT_MIN_FACTOR,
+          VIDEO_LIGHT_MAX_FACTOR,
+          lumaTarget
+        );
+      } catch {
+        track.lightTarget = 1;
+        track.lightLumaTarget = 1;
+      }
+    }
+
+    track.lightFactor = lerp(
+      track.lightFactor,
+      track.lightTarget,
+      VIDEO_LIGHT_SMOOTHING
+    );
+    track.lightLuma = lerp(
+      track.lightLuma,
+      track.lightLumaTarget,
+      VIDEO_LIGHT_SMOOTHING
+    );
+  });
+}
+
 function updateDrift(nowMs, deltaMs) {
   if (!driftState.enabled) {
     return;
@@ -1093,19 +1439,220 @@ function applyRoomOpacity(nowMs) {
   const pointer = activePointer();
 
   rooms.forEach((room) => {
+    const track = trackForRoomIndex(room.index);
     const activation = roomActivation(room.index, nowMs);
     const brightness = roomBaseBrightness(room.index);
-    const roomAlpha = activation * brightness;
+    const roomAlpha = activation * brightness * track.lightFactor;
 
     room.surfaces.forEach((surface) => {
       const torch = surfaceTorchOpacity(surface, room.index, pointer);
       const soft = roomSoftness(room.index);
-      const alpha = roomAlpha * torch * (1 - soft * 0.18);
+      const alpha = clamp(roomAlpha * torch * (1 - soft * 0.18), 0, 1);
       surface.mesh.material.opacity = alpha;
       surface.mesh.material.color.setScalar(1 - soft * 0.22);
       surface.mesh.visible = alpha > 0.001;
     });
   });
+}
+
+function updateModelLighting() {
+  if (!modelState.loaded || !modelState.root || modelState.materials.length === 0) {
+    return;
+  }
+
+  const track = trackForRoomIndex(modelState.roomIndex);
+  const wallDrivenLight = Math.pow(clamp(track.lightLuma, 0, 1), MODEL_LIGHT_GAMMA);
+  modelState.lightFactor = lerp(
+    modelState.lightFactor,
+    wallDrivenLight,
+    MODEL_LIGHT_SMOOTHING
+  );
+
+  const intensityFactor = lerp(
+    MODEL_LIGHT_MIN_INTENSITY_FACTOR,
+    MODEL_LIGHT_MAX_INTENSITY_FACTOR,
+    modelState.lightFactor
+  );
+  modelAmbientLight.intensity = MODEL_AMBIENT_BASE_INTENSITY * intensityFactor;
+  modelKeyLight.intensity = MODEL_KEY_BASE_INTENSITY * intensityFactor;
+
+  const colorScale = lerp(
+    MODEL_LIGHT_MIN_COLOR,
+    MODEL_LIGHT_MAX_COLOR,
+    modelState.lightFactor
+  );
+
+  modelState.materials.forEach((entry) => {
+    const {
+      material,
+      baseOpacity,
+      baseColor,
+      baseEmissive,
+      baseEmissiveIntensity,
+    } = entry;
+    material.opacity = baseOpacity;
+    material.transparent = true;
+    if (baseColor && material.color) {
+      material.color.copy(baseColor).multiplyScalar(colorScale);
+    }
+    if (baseEmissive && material.emissive) {
+      material.emissive.copy(baseEmissive).multiplyScalar(colorScale);
+    }
+    if (typeof material.emissiveIntensity === "number") {
+      material.emissiveIntensity = baseEmissiveIntensity * colorScale;
+    }
+  });
+}
+
+function updateModelDreamWarp(nowMs) {
+  if (!modelState.loaded || modelState.dreamShaders.length === 0) {
+    return;
+  }
+
+  const t = nowMs * 0.001;
+  if (!modelState.dissolveActive) {
+    modelState.dissolveActive = true;
+    modelState.dissolveCycleStartMs = nowMs;
+  }
+
+  const fullCycleMs = Math.max(1, modelState.dissolveOutMs + modelState.dissolveInMs);
+  const cycleProgress =
+    ((nowMs - modelState.dissolveCycleStartMs) % fullCycleMs) / fullCycleMs;
+  const pulse = cycleProgress < 0.5 ? cycleProgress * 2 : (1 - cycleProgress) * 2;
+  const eased = 0.5 - 0.5 * Math.cos(pulse * Math.PI);
+  const visibilityT = clamp(
+    (eased - MODEL_DISSOLVE_VISIBILITY_EDGE) /
+      Math.max(0.0001, 1 - MODEL_DISSOLVE_VISIBILITY_EDGE),
+    0,
+    1
+  );
+  const visibilitySmooth = visibilityT * visibilityT * (3 - 2 * visibilityT);
+  const dissolveVisibility = lerp(
+    MODEL_DISSOLVE_MIN_VISIBILITY,
+    1,
+    visibilitySmooth
+  );
+
+  modelState.dissolveRadius = lerp(
+    modelState.dissolveBaseRadius,
+    modelState.dissolveMaxRadius,
+    eased
+  );
+
+  const driftX = Math.sin(t * 0.47) * modelState.dissolveDriftAmp * 0.72;
+  const driftY = Math.cos(t * 0.39) * modelState.dissolveDriftAmp * 0.55;
+  const driftZ = Math.sin(t * 0.31 + 1.8) * modelState.dissolveDriftAmp * 0.68;
+  modelState.dissolveCenterWorld.copy(modelState.centerWorld);
+  modelState.dissolveCenterWorld.x += driftX;
+  modelState.dissolveCenterWorld.y += driftY;
+  modelState.dissolveCenterWorld.z += driftZ;
+
+  modelState.dreamShaders.forEach((shader) => {
+    if (!shader.uniforms?.uDreamTime) {
+      return;
+    }
+    shader.uniforms.uDreamTime.value = t;
+    if (shader.uniforms.uDissolveActive) {
+      shader.uniforms.uDissolveActive.value = 1;
+    }
+    if (shader.uniforms.uDissolveCenter) {
+      shader.uniforms.uDissolveCenter.value.copy(modelState.dissolveCenterWorld);
+    }
+    if (shader.uniforms.uDissolveRadius) {
+      shader.uniforms.uDissolveRadius.value = modelState.dissolveRadius;
+    }
+    if (shader.uniforms.uDissolveSoftness) {
+      shader.uniforms.uDissolveSoftness.value = modelState.dissolveSoftness;
+    }
+    if (shader.uniforms.uDissolveJitter) {
+      shader.uniforms.uDissolveJitter.value = modelState.dissolveJitter;
+    }
+    if (shader.uniforms.uDissolveVisibility) {
+      shader.uniforms.uDissolveVisibility.value = dissolveVisibility;
+    }
+    if (shader.uniforms.uDissolveSideStartX) {
+      shader.uniforms.uDissolveSideStartX.value = modelState.dissolveSideStartX;
+    }
+    if (shader.uniforms.uDissolveSideEndX) {
+      shader.uniforms.uDissolveSideEndX.value = modelState.dissolveSideEndX;
+    }
+    if (shader.uniforms.uDissolveProtectedAlpha) {
+      shader.uniforms.uDissolveProtectedAlpha.value = MODEL_DISSOLVE_PROTECTED_ALPHA;
+    }
+  });
+}
+
+function updateModelPointerLight() {
+  if (!modelState.loaded || !modelState.root) {
+    modelState.pointerLightIntensity = lerp(
+      modelState.pointerLightIntensity,
+      0,
+      MODEL_POINTER_LIGHT_SMOOTHING
+    );
+    modelPointerLight.intensity = modelState.pointerLightIntensity;
+    return;
+  }
+
+  const pointer = activePointer();
+  if (!pointer) {
+    modelState.pointerLightIntensity = lerp(
+      modelState.pointerLightIntensity,
+      0,
+      MODEL_POINTER_LIGHT_SMOOTHING
+    );
+    modelPointerLight.intensity = modelState.pointerLightIntensity;
+    return;
+  }
+
+  const width = Math.max(1, geometryState.width);
+  const height = Math.max(1, geometryState.height);
+  let targetIntensity = 0;
+  const screenCenter = projectToScreen(modelState.centerWorld);
+  const distancePx = Math.hypot(pointer.x - screenCenter.x, pointer.y - screenCenter.y);
+  const radiusPx = Math.min(width, height) * MODEL_POINTER_LIGHT_HOVER_RADIUS;
+  const proximity = clamp(1 - distancePx / Math.max(1, radiusPx), 0, 1);
+
+  modelRaycastNdc.set((pointer.x / width) * 2 - 1, -(pointer.y / height) * 2 + 1);
+  raycaster.setFromCamera(modelRaycastNdc, camera);
+  const hits = raycaster.intersectObject(modelState.root, true);
+
+  if (hits.length > 0) {
+    const hit = hits[0];
+    modelPointerTarget.copy(hit.point);
+
+    if (hit.face) {
+      modelPointerNormal.copy(hit.face.normal);
+      modelPointerNormal.transformDirection(hit.object.matrixWorld);
+    } else {
+      modelPointerNormal.copy(raycaster.ray.direction).multiplyScalar(-1);
+    }
+
+    modelPointerTarget.addScaledVector(modelPointerNormal, MODEL_POINTER_LIGHT_OFFSET);
+    modelPointerCameraVec.copy(camera.position).sub(hit.point).normalize();
+    modelPointerTarget.addScaledVector(
+      modelPointerCameraVec,
+      MODEL_POINTER_LIGHT_CENTER_OFFSET
+    );
+    modelPointerTarget.lerp(modelState.centerWorld, MODEL_POINTER_LIGHT_HIT_BLEND);
+    targetIntensity = MODEL_POINTER_LIGHT_MAX_INTENSITY * Math.pow(proximity, 1.55);
+  } else {
+    modelPointerTarget.copy(modelState.centerWorld);
+    modelPointerCameraVec.copy(camera.position).sub(modelState.centerWorld).normalize();
+    modelPointerTarget.addScaledVector(
+      modelPointerCameraVec,
+      MODEL_POINTER_LIGHT_CENTER_OFFSET
+    );
+    targetIntensity =
+      MODEL_POINTER_LIGHT_MAX_INTENSITY * 0.78 * Math.pow(clamp(proximity, 0, 1), 1.35);
+  }
+
+  modelPointerLight.position.lerp(modelPointerTarget, MODEL_POINTER_LIGHT_SMOOTHING);
+  modelState.pointerLightIntensity = lerp(
+    modelState.pointerLightIntensity,
+    targetIntensity,
+    MODEL_POINTER_LIGHT_SMOOTHING
+  );
+  modelPointerLight.intensity = modelState.pointerLightIntensity;
 }
 
 function handleCanvasClick(event) {
@@ -1119,6 +1666,7 @@ function handleCanvasClick(event) {
 
   pointerNdc.set(x, y);
   raycaster.setFromCamera(pointerNdc, camera);
+
   const hits = raycaster.intersectObjects(clickableMeshes, false);
   if (hits.length === 0) {
     return;
@@ -1134,11 +1682,15 @@ function render(nowMs) {
   updateLoopState(nowMs);
   syncTrackPlayback(nowMs);
   updateSoftTrackTextures(nowMs);
+  updateTrackLighting(nowMs);
   updateMobileInput(nowMs, deltaMs);
   updateDrift(nowMs, deltaMs);
   updatePan(nowMs);
   camera.updateMatrixWorld();
   applyRoomOpacity(nowMs);
+  updateModelLighting();
+  updateModelDreamWarp(nowMs);
+  updateModelPointerLight();
 
   renderer.render(scene, camera);
   frameRequestId = window.requestAnimationFrame(render);
