@@ -1,4 +1,5 @@
 const VIDEO_SRC = "Film_Strips_Wall_720_h264.mp4";
+const MODEL_SRC = "SSJJ.glb";
 const LOOP_WRAP_EPSILON = 0.2;
 const ROOM_ON_DELAY_MS = 1000;
 const ROOM_FADE_MS = 420;
@@ -15,6 +16,11 @@ const ROOM_NEAR_DEPTH = 2.4;
 const ROOM_HALF_HEIGHT = 1.45;
 const ROOM_HALF_WIDTH = ROOM_HALF_HEIGHT * (16 / 9);
 const ROOM_PATCH_SEGMENTS = 20;
+const MODEL_WIDTH_FIT = 0.72;
+const MODEL_HEIGHT_FIT = 0.85;
+const MODEL_DEPTH_FIT = 0.58;
+const MODEL_FLOOR_MARGIN = 0.01;
+const MODEL_WALL_MARGIN = 0.04;
 
 const DRIFT_BASE_SPEED = 0.08;
 const DRIFT_MAX_SPEED = 0.32;
@@ -84,6 +90,12 @@ const MAX_ANISOTROPY = Math.max(1, renderer.capabilities.getMaxAnisotropy());
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
+
+const modelAmbientLight = new THREE.AmbientLight(0xffffff, 0.95);
+const modelKeyLight = new THREE.DirectionalLight(0xffffff, 0.85);
+modelKeyLight.position.set(-1.2, 1.8, 1.4);
+scene.add(modelAmbientLight);
+scene.add(modelKeyLight);
 
 const camera = new THREE.PerspectiveCamera(CAMERA_FOV, 1, 0.05, 220);
 camera.position.set(0, 0, 0);
@@ -156,6 +168,10 @@ let frameRequestId = null;
 let lastFrameTimeMs = performance.now();
 
 const clickableMeshes = [];
+const modelState = {
+  root: null,
+  loaded: false,
+};
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -291,6 +307,91 @@ function createTrack(depth, existingVideo = null) {
 }
 
 const tracks = [createTrack(0, sourceVideo), createTrack(1), createTrack(2)];
+
+function fitModelInFirstRoom(root) {
+  root.position.set(0, 0, 0);
+  root.rotation.set(0, 0, 0);
+  root.scale.setScalar(1);
+  root.updateMatrixWorld(true);
+
+  const initialBounds = new THREE.Box3().setFromObject(root);
+  if (initialBounds.isEmpty()) {
+    return;
+  }
+
+  const size = new THREE.Vector3();
+  initialBounds.getSize(size);
+  if (size.x < size.z) {
+    root.rotation.y = Math.PI / 2;
+    root.updateMatrixWorld(true);
+  }
+
+  const bounds = new THREE.Box3().setFromObject(root);
+  bounds.getSize(size);
+
+  const maxWidth = ROOM_HALF_WIDTH * 2 * MODEL_WIDTH_FIT;
+  const maxHeight = ROOM_HALF_HEIGHT * 2 * MODEL_HEIGHT_FIT;
+  const maxDepth = ROOM_LENGTH * MODEL_DEPTH_FIT;
+  const scale = Math.min(
+    maxWidth / Math.max(size.x, 0.001),
+    maxHeight / Math.max(size.y, 0.001),
+    maxDepth / Math.max(size.z, 0.001)
+  );
+  root.scale.setScalar(scale);
+  root.updateMatrixWorld(true);
+
+  const placedBounds = new THREE.Box3().setFromObject(root);
+  const floorY = -ROOM_HALF_HEIGHT + MODEL_FLOOR_MARGIN;
+  const backWallZ = -(ROOM_NEAR_DEPTH + ROOM_LENGTH) + MODEL_WALL_MARGIN;
+  const centerX = (placedBounds.min.x + placedBounds.max.x) * 0.5;
+
+  root.position.x += -centerX;
+  root.position.y += floorY - placedBounds.min.y;
+  root.position.z += backWallZ - placedBounds.min.z;
+  root.updateMatrixWorld(true);
+}
+
+function loadModelAsset() {
+  if (!THREE.GLTFLoader) {
+    console.warn("GLTFLoader is unavailable; SSJJ.glb was not loaded.");
+    return;
+  }
+
+  const loader = new THREE.GLTFLoader();
+  loader.load(
+    MODEL_SRC,
+    (gltf) => {
+      const root = gltf.scene || gltf.scenes?.[0];
+      if (!root) {
+        return;
+      }
+
+      root.traverse((node) => {
+        if (!node.isMesh) {
+          return;
+        }
+
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        mats.forEach((mat) => {
+          if (!mat || !mat.map) {
+            return;
+          }
+          mat.map.anisotropy = MAX_ANISOTROPY;
+          mat.map.needsUpdate = true;
+        });
+      });
+
+      scene.add(root);
+      modelState.root = root;
+      modelState.loaded = true;
+      fitModelInFirstRoom(root);
+    },
+    undefined,
+    (error) => {
+      console.warn("Failed to load SSJJ.glb", error);
+    }
+  );
+}
 
 function trackForRoomIndex(roomIndex) {
   if (roomIndex <= 0) {
@@ -510,6 +611,9 @@ function resizeRenderer() {
   }
 
   rebuildRoomGeometry();
+  if (modelState.loaded && modelState.root) {
+    fitModelInFirstRoom(modelState.root);
+  }
 }
 
 function setInputMode(mode) {
@@ -1155,6 +1259,7 @@ function init() {
     configureTrackSampling(track);
   });
 
+  loadModelAsset();
   resizeRenderer();
   wireEvents();
   void startPlayback();
